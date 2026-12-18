@@ -299,6 +299,8 @@ jobs:
       - name: Unit Tests (FUSE 2)
         if: startsWith( matrix.os, 'ubuntu' ) && !matrix.libfuse-version
         run: |
+          # The default lookup prefers libfuse3 when both are installed. Force libfuse2 for this job.
+          export FUSE_LIBRARY_NAME=fuse
           python3 -c 'import mfusepy; assert mfusepy.fuse_version_major == 2'
           MFUSEPY_EXPECT_FUSE_MAJOR=2 python3 -m pytest -v -rs tests
 

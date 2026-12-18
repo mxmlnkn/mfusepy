@@ -148,6 +148,16 @@ def _get_fuse_version_patch(libfuse: ctypes.CDLL) -> Optional[int]:
     return int(parts[2])
 
 
+# libfuse 3 releases through 3.18.3 are verified by tests/headers/download.sh and
+# tests/test_struct_layout_headers.py. The hotfix is only compared for the newest known minor,
+# because fuse_pkgversion() was added in libfuse 3.17 and older releases use a placeholder patch.
+_MAX_KNOWN_LIBFUSE3_VERSION = (3, 18, 3)
+
+
+def _is_known_libfuse3_version(fuse_version: tuple[int, int, int]) -> bool:
+    return fuse_version[0] == 3 and fuse_version <= _MAX_KNOWN_LIBFUSE3_VERSION
+
+
 @dataclass(frozen=True)
 class _FuseContext:
     """Inputs that determine the ctypes layouts constructed by _FuseTypes."""
@@ -180,6 +190,7 @@ class _FuseContext:
         #     UnicodeDecodeError: 'utf-8' codec can't decode byte 0xe8 in position 1:
         #     invalid continuation byte
         _libfuse_path = os.environ.get('FUSE_LIBRARY_PATH')
+        _fallback_libfuse_path: Optional[str] = None
         if not _libfuse_path:
             if _system == 'Darwin':
                 # libfuse dependency
@@ -243,6 +254,12 @@ class _FuseContext:
                             break
             elif _libfuse_name := os.environ.get('FUSE_LIBRARY_NAME'):
                 _libfuse_path = find_library(_libfuse_name)
+            elif _system == 'Linux':
+                _libfuse_path = find_library('fuse3')
+                _fallback_libfuse_path = find_library('fuse')
+                if not _libfuse_path:
+                    _libfuse_path = _fallback_libfuse_path
+                    _fallback_libfuse_path = None
             else:
                 _libfuse_path = find_library('fuse')
                 if not _libfuse_path:
@@ -250,20 +267,40 @@ class _FuseContext:
 
         if not _libfuse_path:
             raise OSError('Unable to find libfuse')
-        _libfuse = ctypes.CDLL(_libfuse_path)
 
-        # NetBSD's librefuse is a FUSE reimplementation on top of puffs (no perfused daemon needed).
-        # Its struct layouts differ from libfuse and are fixed, i.e. independent of the FUSE API version.
-        # fuse_pkgversion() returns e.g. "ReFUSE 3.10" for librefuse, but e.g. "3.18.2" for libfuse 3 (pkgsrc fuse3).
-        _librefuse = False
-        if _system == 'NetBSD' and hasattr(_libfuse, 'fuse_pkgversion'):
-            _libfuse.fuse_pkgversion.restype = ctypes.c_char_p
-            _librefuse = (_libfuse.fuse_pkgversion() or b'').startswith(b'ReFUSE')
+        _libfuse_paths = [_libfuse_path]
+        if _fallback_libfuse_path:
+            _libfuse_paths.append(_fallback_libfuse_path)
+        for index, _libfuse_path in enumerate(_libfuse_paths):
+            _libfuse = ctypes.CDLL(_libfuse_path)
 
-        fuse_version_major, fuse_version_minor = get_fuse_version(_libfuse)
-        version_patch = _get_fuse_version_patch(_libfuse)
-        # Assume the most recent patch version in case it cannot be determined from the version string.
-        fuse_version = (fuse_version_major, fuse_version_minor, 9 if version_patch is None else version_patch)
+            # NetBSD's librefuse is a FUSE reimplementation on top of puffs (no perfused daemon needed).
+            # Its struct layouts differ from libfuse and are fixed, i.e. independent of the FUSE API version.
+            # fuse_pkgversion() returns e.g. "ReFUSE 3.10" for librefuse, but e.g. "3.18.2" for libfuse 3
+            # (pkgsrc fuse3).
+            _librefuse = False
+            if _system == 'NetBSD' and hasattr(_libfuse, 'fuse_pkgversion'):
+                _libfuse.fuse_pkgversion.restype = ctypes.c_char_p
+                _librefuse = (_libfuse.fuse_pkgversion() or b'').startswith(b'ReFUSE')
+
+            fuse_version_major, fuse_version_minor = get_fuse_version(_libfuse)
+            version_patch = _get_fuse_version_patch(_libfuse)
+            # Assume the most recent patch version in case it cannot be determined from the version string.
+            fuse_version = (fuse_version_major, fuse_version_minor, 9 if version_patch is None else version_patch)
+            if (
+                index + 1 < len(_libfuse_paths)
+                and fuse_version_major == 3
+                and not _is_known_libfuse3_version(fuse_version)
+            ):
+                log.warning(
+                    "Ignoring libfuse %s at %s because its ABI was not verified. Falling back to %s.",
+                    '.'.join(map(str, fuse_version)),
+                    _libfuse_path,
+                    _libfuse_paths[index + 1],
+                )
+                continue
+            break
+
         if fuse_version_major == 2 and fuse_version_minor < 6:
             raise AttributeError(
                 f"Found library {_libfuse_path} is too old: {fuse_version_major}.{fuse_version_minor}. "
